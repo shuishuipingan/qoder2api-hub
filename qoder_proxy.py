@@ -7035,7 +7035,7 @@ def _current_turn_start(messages):
 # issue #60 follow-up：DeepSeek 的**上游 key 是 `dfmodel`**（显示名 DeepSeek-V4-Flash），
 # 只写 "deepseek" 匹配不到 -> auto 一直是文本化，模型照抄伪协议。两个都保留。
 STRUCTURED_TOOL_HISTORY_WHITELIST = ("qwen", "glm", "gm4", "gm5",
-                                   "deepseek", "dfmodel")
+                                   "deepseek", "dfmodel", "minimax")
 _STRUCTURED_LOG_ONCE = {"done": False}
 
 
