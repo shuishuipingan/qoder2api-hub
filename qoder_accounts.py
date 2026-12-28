@@ -2753,9 +2753,26 @@ class Account(object):
         """刷新 access token。drt- 走 deviceToken，jrt-/PAT 走 jobToken。
 
         PAT 永不覆盖活跃的 OAuth 会话，只做 jrt- 过期后的最终兜底。
+        openapi 基址按 openapi_candidates() 顺序尝试：候选域 404/网络故障
+        （如 api.qoder.sh 对 token 端点返回 Region Not Found）时换下一个；
+        凭证层面失效（session dead）立即终止，不换域。
         """
         cfg = self.realm_config()
-        base = cfg["openapi"]
+        if not self.refresh_token and not self.personal_token:
+            self.last_error = "no refresh token; sign in again"
+            return False
+        bases = openapi_candidates(self.realm, cfg)
+        if not bases:
+            bases = [str(cfg.get("openapi") or "").rstrip("/")]
+        for base in bases:
+            if self._refresh_chain(base):
+                return True
+            last_err = str(self.last_error or "")
+            if last_err.startswith("session dead") or not self.enabled:
+                return False
+        return False
+
+    def _refresh_chain(self, base):
         # 1) OAuth 设备族
         if self.refresh_token.startswith("drt-"):
             return self._post_token(base + PATH_DEVICE_REFRESH,
@@ -2766,11 +2783,8 @@ class Account(object):
                                 {"refresh_token": self.refresh_token}, kind="job"):
                 return True
         if self.personal_token:
-            if self._post_token(base + PATH_JOB_EXCHANGE,
-                                {"personal_token": self.personal_token}, kind="job"):
-                return True
-        if not self.refresh_token and not self.personal_token:
-            self.last_error = "no refresh token; sign in again"
+            return self._post_token(base + PATH_JOB_EXCHANGE,
+                                    {"personal_token": self.personal_token}, kind="job")
         return False
 
     def _post_token(self, url, payload, kind):

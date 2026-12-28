@@ -9874,6 +9874,20 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None,
                         level="WARN", tag="chat")
                     # Break to the common lease release and request-fault path.
                     break
+                # 区域路由故障：上游对整域推理入口下线/迁移时，所有请求都回
+                # 404 "Region Not Found"（实测 api.qoder.sh 2026-12-26 起，
+                # 与 openapi 基址同症状）。同域重试无意义；签名只覆盖 path，
+                # 换推理域不破坏签名 -> 立即切下一个候选网关。
+                if (exc.code == 404 and host_i + 1 < len(hosts)
+                        and "region not found" in detail.lower()):
+                    host_i += 1
+                    raw_url = hosts[host_i] + CHAT_PATH
+                    log("region-not-found 404 on '%s' model '%s' - switching "
+                        "gateway host to %s"
+                        % (account.uid[:8], model, hosts[host_i]),
+                        level="WARN", tag="chat")
+                    exc.close()
+                    continue
                 # issue #38：上游排队 -> 等放行后重试同一账号（不把排队 JSON
                 # 交给客户端）。仅在预算与单轮上限内等待；超出即按原错误走
                 # 既有分类（fail-open 语义不变）。
