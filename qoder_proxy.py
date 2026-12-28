@@ -9225,7 +9225,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
       - 重开时 open_upstream 的 RateLimited/HTTPError 记日志后仍以**原信封**
         错误上抛（原错误才是本次请求的真实结果，且其分支已具备友好映射）
       - 传输层瞬时错误（TLS EOF 等）同样触发重开
-    传入的 resp 由调用方的 with/finally 关闭；本函数只负责关闭重开的新连接。
+    重试前先关闭当前响应，释放团队并发名额。调用方仍负责退出最初的 with。
     """
     reopen_options = {"usage_ctx": usage_ctx} if usage_ctx is not None else {}
     if usage_ctx is None:
@@ -9247,10 +9247,10 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "(try %d/%d), reopening upstream"
                     % (exc.status, model, min(attempt + 1, _queue_budget()),
                        _queue_budget()), level="WARN", tag="chat")
+                cur.close()
                 time.sleep(_envelope_retry_wait(exc, attempt + 1))
                 if _is_image_conversion_timeout(exc.detail):
                     reopen_options["usage_ctx"] = usage_ctx
-                    cur.close()  # Release the original team lease before same-account reopen.
                 try:
                     new_resp, account, _ = open_upstream(
                         payload, session_key=session_key, target_realm=realm,
@@ -9261,11 +9261,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     # 以原信封错误进入既有处理路径（排队则转 429，issue #71）
                     raise _as_rate_limited_for_queue(exc, model)
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
             except Exception as exc:
                 if attempt >= TRANSIENT_MAX_RETRIES or \
@@ -9275,6 +9270,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "%s - reopening upstream"
                     % (model, attempt + 1, TRANSIENT_MAX_RETRIES + 1,
                        str(exc)[:120]), level="WARN", tag="chat")
+                cur.close()
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = open_upstream(
@@ -9284,11 +9280,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     log("reopen after transport error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     raise exc
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
     finally:
         if cur is not resp:
@@ -12144,6 +12135,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         self._chunked = False
+
+    def _client_disconnected(self):
+        """重试前检查连接是否已关闭，不消费下一条 HTTP 请求。"""
+        import select
+        peer = getattr(self, "connection", None)
+        if not isinstance(peer, socket.socket):
+            return False
+        try:
+            return bool(select.select([peer], [], [], 0)[0]) and not peer.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError, ValueError):
+            return False
+        except OSError:
+            return True
 
     def _wait_for_upstream_retry(self, seconds):
         """重开上游前的退避等待（瞬时错误，issue #178）。
@@ -15280,6 +15284,13 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
+                            if self._client_disconnected():
+                                self.close_connection = True
+                                record_error(model, 499, "client disconnected before upstream retry",
+                                             elapsed_ms=int((time.time() - t_start) * 1000),
+                                             stream=True, account=account.uid if account else None,
+                                             key_id=self._key_id_for_usage())
+                                return
                             # 控制帧（response.created 等）先于数据，不能算
                             # “已输出”；以上游数据行计数判断能否重开。
                             if consumed.get("n", 0) == 0 and should_retry_envelope(
@@ -15291,9 +15302,15 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                time.sleep(_envelope_retry_wait(exc, attempts))
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
+                                cur.close()
+                                wait = _envelope_retry_wait(exc, attempts)
+                                if not self._wait_for_upstream_retry(wait) or self._client_disconnected():
+                                    self.close_connection = True
+                                    record_error(model, 499, "client disconnected during upstream retry wait",
+                                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                                 stream=True, account=account.uid if account else None,
+                                                 key_id=self._key_id_for_usage())
+                                    return
                                 try:
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
@@ -15309,11 +15326,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -15325,6 +15337,7 @@ class Handler(BaseHTTPRequestHandler):
                                 log("queue exhausted -> failing over to %s (issue #71)"
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
+                                cur.close()
                                 try:
                                     cur2, account, _ = open_upstream(
                                         chat_req, session_key=session_key,
@@ -15335,11 +15348,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
@@ -15918,6 +15926,7 @@ class Handler(BaseHTTPRequestHandler):
                                     level="WARN", tag="chat")
                                 # Non-queue transient error: nothing has been sent yet,
                                 # so a silent backoff keeps the HTTP status channel open.
+                                cur.close()
                                 if not self._wait_for_upstream_retry(
                                         _envelope_retry_wait(exc, attempts)):
                                     record_error(model, 499, "client disconnected while waiting in queue",
@@ -15925,8 +15934,6 @@ class Handler(BaseHTTPRequestHandler):
                                                  stream=True, account=account.uid if account else None,
                                                  key_id=self._key_id_for_usage())
                                     return
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
                                 try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
@@ -15939,11 +15946,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -15955,6 +15957,7 @@ class Handler(BaseHTTPRequestHandler):
                                 log("queue exhausted -> failing over to %s (issue #71)"
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
+                                cur.close()
                                 try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
@@ -15965,11 +15968,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
