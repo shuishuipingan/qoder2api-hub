@@ -9225,7 +9225,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
       - 重开时 open_upstream 的 RateLimited/HTTPError 记日志后仍以**原信封**
         错误上抛（原错误才是本次请求的真实结果，且其分支已具备友好映射）
       - 传输层瞬时错误（TLS EOF 等）同样触发重开
-    传入的 resp 由调用方的 with/finally 关闭；本函数只负责关闭重开的新连接。
+    重试前先关闭当前响应，释放团队并发名额。调用方仍负责退出最初的 with。
     """
     reopen_options = {"usage_ctx": usage_ctx} if usage_ctx is not None else {}
     if usage_ctx is None:
@@ -9247,10 +9247,10 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "(try %d/%d), reopening upstream"
                     % (exc.status, model, min(attempt + 1, _queue_budget()),
                        _queue_budget()), level="WARN", tag="chat")
+                cur.close()
                 time.sleep(_envelope_retry_wait(exc, attempt + 1))
                 if _is_image_conversion_timeout(exc.detail):
                     reopen_options["usage_ctx"] = usage_ctx
-                    cur.close()  # Release the original team lease before same-account reopen.
                 try:
                     new_resp, account, _ = open_upstream(
                         payload, session_key=session_key, target_realm=realm,
@@ -9261,11 +9261,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     # 以原信封错误进入既有处理路径（排队则转 429，issue #71）
                     raise _as_rate_limited_for_queue(exc, model)
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
             except Exception as exc:
                 if attempt >= TRANSIENT_MAX_RETRIES or \
@@ -9275,6 +9270,7 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     "%s - reopening upstream"
                     % (model, attempt + 1, TRANSIENT_MAX_RETRIES + 1,
                        str(exc)[:120]), level="WARN", tag="chat")
+                cur.close()
                 time.sleep(attempt + 1)
                 try:
                     new_resp, account, _ = open_upstream(
@@ -9284,11 +9280,6 @@ def aggregate_with_envelope_retry(resp, payload, session_key, realm, model,
                     log("reopen after transport error failed: %s"
                         % str(reopen_exc)[:160], level="WARN", tag="chat")
                     raise exc
-                if cur is not resp:
-                    try:
-                        cur.close()
-                    except Exception:
-                        pass
                 cur = new_resp
     finally:
         if cur is not resp:
@@ -10906,7 +10897,9 @@ def _additional_tools_from_input(inp):
     for item in inp:
         if not isinstance(item, dict):
             continue
-        if str(item.get("type") or "") not in ("additional_tools", "mcp_tools"):
+        if str(item.get("type") or "") not in ("additional_tools", "mcp_tools", "tool_search_output"):
+            continue
+        if item.get("type") == "tool_search_output" and item.get("execution") != "client":
             continue
         for key in ("tools", "value"):
             val = item.get(key)
@@ -10916,8 +10909,82 @@ def _additional_tools_from_input(inp):
     return out
 
 
+def _client_search(payload):
+    return any(isinstance(t, dict) and t.get("type") == "tool_search"
+               and t.get("execution") == "client" for t in payload.get("tools") or [])
+
+
+def _search_item(item):
+    args = item.get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    return {"type": "tool_search_call", "id": item["id"], "call_id": item["call_id"],
+            "execution": "client", "status": "completed",
+            "arguments": args if isinstance(args, dict) else {}}
+
+
 def _responses_tool_declarations(payload):
     return list(payload.get("tools") or []) + _additional_tools_from_input(payload.get("input"))
+
+
+def _search_aliases(payload):
+    """Give colliding deferred MCP functions distinct upstream names per request."""
+    items = payload.get("input")
+    if not isinstance(items, list) or not any(
+            isinstance(i, dict) and i.get("type") == "tool_search_output" for i in items):
+        return payload, {}
+    # 兼容同一轮既有 additional_tools 又有客户端搜索结果的情况。
+    fixed = [i for i in items if isinstance(i, dict) and i.get("type") != "tool_search_output"]
+    base, namespaces = _flatten_ns_tools(_responses_tool_declarations(dict(payload, input=fixed)))
+    used = {_tool_declared_name(t) for t in base} | {"tool_search"}
+    known = {(ns, name): name for name, ns in namespaces.items()}
+    aliases = {}
+    updated = []
+    for item in items:
+        if (not isinstance(item, dict) or item.get("type") != "tool_search_output"
+                or item.get("execution") != "client" or not isinstance(item.get("tools"), list)):
+            updated.append(item)
+            continue
+        groups = []
+        for group in item["tools"]:
+            if not isinstance(group, dict) or group.get("type") != "namespace":
+                groups.append(group)
+                continue
+            ns = group.get("name")
+            if not isinstance(ns, str) or not ns.strip() or not isinstance(group.get("tools"), list):
+                groups.append(group)
+                continue
+            children = []
+            for t in group["tools"]:
+                if not isinstance(t, dict) or t.get("type") != "function" or not isinstance(t.get("name"), str):
+                    children.append(t)
+                    continue
+                name = t["name"]
+                pair = (ns, name)
+                if pair not in known:
+                    alias = name
+                    if name in used:
+                        n = len(aliases)
+                        while alias in used:
+                            alias = ("deferred_%d_" % n + name)[:64]
+                            n += 1
+                        aliases[alias] = pair
+                    used.add(alias)
+                    known[pair] = alias
+                children.append(dict(t, name=known[pair]))
+            groups.append(dict(group, tools=children))
+        updated.append(dict(item, tools=groups))
+    if not aliases:
+        return payload, {}
+    for i, item in enumerate(updated):
+        if isinstance(item, dict) and item.get("type") == "function_call":
+            pair = (str(item.get("namespace") or ""), str(item.get("name") or ""))
+            if pair in known:
+                updated[i] = dict(item, name=known[pair])
+    return dict(payload, input=updated), aliases
 
 
 def _stamp_tool_namespace(item, ns_map):
@@ -10926,6 +10993,8 @@ def _stamp_tool_namespace(item, ns_map):
         return item
     name = str(item.get("name") or "")
     ns = ns_map.get(name) if name else None
+    if isinstance(ns, tuple):
+        ns, item["name"] = ns
     if ns and not item.get("namespace"):
         item["namespace"] = ns
     return item
@@ -10988,6 +11057,13 @@ def _tools_for_chat(tools):
             out.append(_downgrade_custom_tool(t))
             continue
         _kind = t.get("type")
+        if _kind == "tool_search" and t.get("execution") == "client":
+            out.append({"type": "function", "name": "tool_search",
+                        "description": t.get("description") or "Search deferred tools by keyword.",
+                        "parameters": t.get("parameters") or {
+                            "type": "object", "properties": {"query": {"type": "string"}},
+                            "required": ["query"]}})
+            continue
         if _kind in (None, "function"):
             out.append(t)
             continue
@@ -11040,6 +11116,7 @@ def _note_ignored_responses(payload, implemented=()):
 
 def responses_to_chat(payload, hosted_web=False):
     """Translate a Responses API request body into a Chat Completions body."""
+    payload, search_aliases = _search_aliases(payload)
     messages = []
     instructions = payload.get("instructions")
     if isinstance(instructions, str) and instructions.strip():
@@ -11056,6 +11133,17 @@ def responses_to_chat(payload, hosted_web=False):
             if not isinstance(item, dict):
                 continue
             itype = item.get("type")
+            if itype == "tool_search_call" and item.get("execution") == "client":
+                args = item.get("arguments") or {}
+                item = dict(item, name="tool_search", arguments=(
+                    args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)))
+                itype = "function_call"
+            elif itype == "tool_search_output" and item.get("execution") == "client":
+                matches, namespaces = _flatten_ns_tools(_additional_tools_from_input([item]))
+                names = [_tool_declared_name(t) for t in matches if _tool_declared_name(t)]
+                item = dict(item, output=json.dumps({"loaded_tools": names,
+                            "namespaces": namespaces}, ensure_ascii=False))
+                itype = "function_call_output"
             if itype in ("additional_tools", "mcp_tools"):
                 continue  # These declarations are collected separately from conversation items.
             if itype in (None, "message"):
@@ -11217,6 +11305,7 @@ def responses_to_chat(payload, hosted_web=False):
             _flat_tools = [t for t in _flat_tools if t.get("type") not in
                            qoder_webtools.SEARCH_DECL_TYPES + qoder_webtools.FETCH_DECL_TYPES]
         chat["tools"] = _tools_for_chat(_flat_tools)
+        _ns_map.update(search_aliases)
         if _ns_map:
             # 回程补 namespace 用（不下发给上游）
             chat["_qd_tool_ns"] = _ns_map
@@ -11266,7 +11355,7 @@ _RESPONSES_INCOMPLETE_REASONS = {
 
 
 def chat_to_response(chat_obj, model, custom_names=None, ns_map=None,
-                     allowed_names=None):
+                     allowed_names=None, client_search=False):
     """Fold a Chat Completions object into a Responses API response object.
 
     custom_names: the set of tool names the client declared as freeform.
@@ -11316,14 +11405,14 @@ def chat_to_response(chat_obj, model, custom_names=None, ns_map=None,
         dsml_calls, clean_t = parse_dsml_tool_calls(text)
         if dsml_calls:
             for dc in dsml_calls:
-                output.append({
+                output.append(_stamp_tool_namespace({
                     "id": _new_id("fc_"),
                     "type": "function_call",
                     "status": "completed",
                     "call_id": dc.get("id") or _new_id("call_"),
                     "name": dc.get("name") or "",
                     "arguments": dc.get("arguments") or "{}",
-                })
+                }, ns_map))
             text = clean_t
     # issue #137：伪 XML 工具调用回退（`<tool_call>Name {json}</tool_call>`）。
     # 与 DSML 回退同位：客户端（Codex 等）走 Responses 协议时同样不许把这种
@@ -11331,16 +11420,19 @@ def chat_to_response(chat_obj, model, custom_names=None, ns_map=None,
     if not (msg.get("tool_calls")) and TOOL_CALL_OPEN in text.lower():
         tag_calls, clean_t = parse_tool_call_tags(text, allowed_names)
         for tc in tag_calls or []:
-            output.append({
+            output.append(_stamp_tool_namespace({
                 "id": _new_id("fc_"),
                 "type": "function_call",
                 "status": "completed",
                 "call_id": tc.get("id") or _new_id("call_"),
                 "name": (tc.get("function") or {}).get("name") or "",
                 "arguments": (tc.get("function") or {}).get("arguments") or "{}",
-            })
+            }, ns_map))
         if tag_calls:
             text = clean_t or ""
+    if client_search:
+        output = [_search_item(t) if t.get("type") == "function_call" and not t.get("namespace")
+                  and t.get("name") == "tool_search" else t for t in output]
     if text or not output:
         output.append({
             "id": _new_id("msg_"),
@@ -11392,6 +11484,7 @@ def stream_responses_events(inner_lines, model, holder):
     finish = "stop"
     usage = None
     tool_calls_map = {}
+    pending_calls = {}
     text_buffer = ""
     dsml_tool_calls = []
     custom_names = set(holder.get("custom_names") or ())
@@ -11488,6 +11581,15 @@ def stream_responses_events(inner_lines, model, holder):
                 fn_name = fn.get("name") or ""
                 fn_args = fn.get("arguments") or ""
                 call_id = tc.get("id") or ""
+                # 名字晚于参数到达时，先等到能区分搜索与普通调用，再发 added。
+                if holder.get("client_search") and idx not in tool_calls_map:
+                    if idx in pending_calls:
+                        prev_id, prev_args = pending_calls.pop(idx)
+                        call_id = call_id or prev_id
+                        fn_args = prev_args + fn_args
+                    if not fn_name:
+                        pending_calls[idx] = (call_id, fn_args)
+                        continue
                 if idx not in tool_calls_map:
                     out_idx = len(outputs)
                     outputs.append(None)
@@ -11514,8 +11616,11 @@ def stream_responses_events(inner_lines, model, holder):
                     else:
                         item["type"] = "function_call"
                         item["arguments"] = ""
-                    yield ev("response.output_item.added",
-                             {"output_index": out_idx, "item": item})
+                    if holder.get("client_search") and fn_name == "tool_search":
+                        entry["search"] = True
+                    else:
+                        yield ev("response.output_item.added",
+                                 {"output_index": out_idx, "item": item})
                 else:
                     entry = tool_calls_map[idx]
                     if fn_name and not entry["name"]:
@@ -11524,7 +11629,8 @@ def stream_responses_events(inner_lines, model, holder):
                             entry["custom"] = True
                 if fn_args:
                     entry["arguments"] += fn_args
-                    if not entry["custom"] and (entry["arguments_started"] or fn_args.strip()):
+                    if (not entry.get("search") and not entry["custom"]
+                            and (entry["arguments_started"] or fn_args.strip())):
                         fragment = fn_args if entry["arguments_started"] else entry["arguments"]
                         entry["arguments_started"] = True
                         yield ev("response.function_call_arguments.delta", {
@@ -11655,10 +11761,17 @@ def stream_responses_events(inner_lines, model, holder):
         outputs[reason_index] = reason_item("completed")
         yield ev("response.output_item.done",
                  {"output_index": reason_index, "item": outputs[reason_index]})
+    if pending_calls:
+        raise EmptyToolEcho(0, "missing_tool_name")
     # 1. 已完成的结构化工具调用
     for idx in sorted(tool_calls_map.keys()):
         entry = tool_calls_map[idx]
-        if entry.get("custom"):
+        if entry.get("search"):
+            fc_item = _search_item({"id": entry["item_id"], "call_id": entry["id"],
+                                    "arguments": entry["arguments"]})
+            yield ev("response.output_item.added",
+                     {"output_index": entry["output_index"], "item": dict(fc_item, status="in_progress")})
+        elif entry.get("custom"):
             # The upstream function wraps freeform input in JSON. Decode the
             # complete string once so deltas and the final item agree.
             custom_input = _unwrap_custom_input(entry["arguments"])
@@ -11812,6 +11925,14 @@ def stream_responses_events(inner_lines, model, holder):
                 "name": dc.get("name") or "",
                 "arguments": dc.get("arguments") or "{}",
             }
+            if holder.get("client_search") and fc_item["name"] == "tool_search":
+                fc_item = _search_item(fc_item)
+                outputs.append(fc_item)
+                yield ev("response.output_item.added", {"output_index": out_idx,
+                         "item": dict(fc_item, status="in_progress")})
+                yield ev("response.output_item.done", {"output_index": out_idx, "item": fc_item})
+                continue
+            _stamp_tool_namespace(fc_item, holder.get("tool_ns"))
             outputs.append(fc_item)
             yield ev("response.output_item.added", {
                 "output_index": out_idx,
@@ -12014,6 +12135,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         self._chunked = False
+
+    def _client_disconnected(self):
+        """重试前检查连接是否已关闭，不消费下一条 HTTP 请求。"""
+        import select
+        peer = getattr(self, "connection", None)
+        if not isinstance(peer, socket.socket):
+            return False
+        try:
+            return bool(select.select([peer], [], [], 0)[0]) and not peer.recv(1, socket.MSG_PEEK)
+        except (BlockingIOError, InterruptedError, ValueError):
+            return False
+        except OSError:
+            return True
 
     def _wait_for_upstream_retry(self, seconds):
         """重开上游前的退避等待（瞬时错误，issue #178）。
@@ -14977,10 +15111,12 @@ class Handler(BaseHTTPRequestHandler):
             tool_ns = chat_req.get("_qd_tool_ns") or {}
             if not want_stream:
                 return self._json(200, web_output.enhance(chat_to_response(obj, model,
-                    custom_names=custom_names, ns_map=tool_ns, allowed_names=all_names)))
+                    custom_names=custom_names, ns_map=tool_ns, allowed_names=all_names,
+                    client_search=_client_search(payload))))
             frames = stream_responses_events(_chat_chunks_iter(obj, model), model, {
                 "usage": obj.get("usage"), "resolved_model": obj.get("resolved_model"),
                 "custom_names": custom_names, "tool_ns": tool_ns, "allowed_names": all_names,
+                "client_search": _client_search(payload),
             })
             web_output.stream_final(clean_responses_frame(frame) for frame in frames)
             return
@@ -14997,6 +15133,7 @@ class Handler(BaseHTTPRequestHandler):
         session_key = extract_session_key(self.headers, payload)
         # issue #127：在转换成 chat 请求前保留原始 custom 类型。
         custom_names = custom_tool_names(_responses_tool_declarations(payload))
+        client_search = _client_search(payload)
         chat_req = responses_to_chat(payload)
         tool_ns = chat_req.get("_qd_tool_ns") or {}
         self._apply_context_header(chat_req)  # issue #106
@@ -15009,6 +15146,7 @@ class Handler(BaseHTTPRequestHandler):
                chat_req.get("reasoning_effort"),
                sorted(custom_names) or "-"))
         holder = {"usage": None, "custom_names": custom_names,
+                  "client_search": client_search,
                   "tool_ns": tool_ns,
                   "allowed_names": _tool_names_from_payload(chat_req)}
         # account 预置在 try 之外：下面所有 except 里的 record_error 都会引用它，
@@ -15146,6 +15284,13 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         except UpstreamStatus as exc:
                             _handle_envelope_account_cooldown(account, exc, model=model, session_key=session_key)
+                            if self._client_disconnected():
+                                self.close_connection = True
+                                record_error(model, 499, "client disconnected before upstream retry",
+                                             elapsed_ms=int((time.time() - t_start) * 1000),
+                                             stream=True, account=account.uid if account else None,
+                                             key_id=self._key_id_for_usage())
+                                return
                             # 控制帧（response.created 等）先于数据，不能算
                             # “已输出”；以上游数据行计数判断能否重开。
                             if consumed.get("n", 0) == 0 and should_retry_envelope(
@@ -15157,9 +15302,15 @@ class Handler(BaseHTTPRequestHandler):
                                        min(attempts + 1, _queue_budget()),
                                        _queue_budget()),
                                     level="WARN", tag="chat")
-                                time.sleep(_envelope_retry_wait(exc, attempts))
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
+                                cur.close()
+                                wait = _envelope_retry_wait(exc, attempts)
+                                if not self._wait_for_upstream_retry(wait) or self._client_disconnected():
+                                    self.close_connection = True
+                                    record_error(model, 499, "client disconnected during upstream retry wait",
+                                                 elapsed_ms=int((time.time() - t_start) * 1000),
+                                                 stream=True, account=account.uid if account else None,
+                                                 key_id=self._key_id_for_usage())
+                                    return
                                 try:
                                     # 必须用转换后的 chat 请求体重开：原始
                                     # Responses 体的会话在 input 字段里，而
@@ -15175,11 +15326,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -15191,6 +15337,7 @@ class Handler(BaseHTTPRequestHandler):
                                 log("queue exhausted -> failing over to %s (issue #71)"
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
+                                cur.close()
                                 try:
                                     cur2, account, _ = open_upstream(
                                         chat_req, session_key=session_key,
@@ -15201,11 +15348,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
@@ -15317,6 +15459,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(502, EMPTY_UPSTREAM_STREAM_MESSAGE, "server_error")
             wall = int((time.time() - t_start) * 1000)
             result = chat_to_response(chat_obj, model, custom_names,
+                                       client_search=client_search,
                                        ns_map=tool_ns,
                                        allowed_names=_tool_names_from_payload(chat_req))
             record_usage(model, chat_obj.get("usage"), stream=False,
@@ -15783,6 +15926,7 @@ class Handler(BaseHTTPRequestHandler):
                                     level="WARN", tag="chat")
                                 # Non-queue transient error: nothing has been sent yet,
                                 # so a silent backoff keeps the HTTP status channel open.
+                                cur.close()
                                 if not self._wait_for_upstream_retry(
                                         _envelope_retry_wait(exc, attempts)):
                                     record_error(model, 499, "client disconnected while waiting in queue",
@@ -15790,8 +15934,6 @@ class Handler(BaseHTTPRequestHandler):
                                                  stream=True, account=account.uid if account else None,
                                                  key_id=self._key_id_for_usage())
                                     return
-                                if _is_image_conversion_timeout(exc.detail):
-                                    cur.close()  # Release team concurrency before reopening.
                                 try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
@@ -15804,11 +15946,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:160], level="WARN")
                                     pump_exc = exc
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             # issue #71：排队耗尽 -> 先试另一区（同一模型、区域级排队），
@@ -15820,6 +15957,7 @@ class Handler(BaseHTTPRequestHandler):
                                 log("queue exhausted -> failing over to %s (issue #71)"
                                     % _alt71, level="WARN", tag="chat")
                                 _switched71 = True
+                                cur.close()
                                 try:
                                     cur2, account, _ = open_upstream(
                                         payload, session_key=session_key,
@@ -15830,11 +15968,6 @@ class Handler(BaseHTTPRequestHandler):
                                         % str(rex)[:120], level="WARN")
                                     pump_exc = _as_rate_limited_for_queue(exc, model)
                                     break
-                                if cur is not upstream:
-                                    try:
-                                        cur.close()
-                                    except Exception:
-                                        pass
                                 cur = cur2
                                 continue
                             pump_exc = _as_rate_limited_for_queue(exc, model)
