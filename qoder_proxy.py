@@ -11038,10 +11038,43 @@ def _note_ignored_responses(payload, implemented=()):
         pass
 
 
+def _codex_title_format(payload):
+    """Recognize the CLI's title task, not arbitrary client-supplied schemas."""
+    text = payload.get("text")
+    fmt = text.get("format") if isinstance(text, dict) else None
+    if not isinstance(fmt, dict) or fmt.get("type") != "json_schema":
+        return None
+    if fmt.get("name") != "codex_output_schema" or fmt.get("strict") is not True:
+        return None
+    schema = {"type": "object", "required": ["title"], "additionalProperties": False,
+              "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 36}}}
+    items = payload.get("input")
+    if fmt.get("schema") != schema or not isinstance(items, list) or not items:
+        return None
+    last = items[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return None
+    prompt = _flatten_content(last.get("content"))
+    if not isinstance(prompt, str) or not prompt.startswith(
+            "Generate a concise, single-line task title of at most 36 characters"):
+        return None
+    return schema if prompt.partition("\n\nUser prompt:\n")[2].strip() else None
+
+
 def responses_to_chat(payload, hosted_web=False):
     """Translate a Responses API request body into a Chat Completions body."""
     messages = []
     instructions = payload.get("instructions")
+    # The upstream chat bridge has no native text.format. Pass this known
+    # contract as guidance without replacing caller instructions or tools.
+    title_format = _codex_title_format(payload)
+    if title_format:
+        guidance = ("Return JSON only, without Markdown. Output format "
+                    "(JSON Schema): " + json.dumps(title_format))
+        if isinstance(instructions, str) and instructions.strip():
+            instructions += "\n" + guidance
+        else:
+            instructions = guidance
     if isinstance(instructions, str) and instructions.strip():
         messages.append({"role": "system", "content": instructions})
     inp = payload.get("input")
@@ -11229,7 +11262,10 @@ def responses_to_chat(payload, hosted_web=False):
         chat["parallel_tool_calls"] = True
     if isinstance(payload.get("stream_options"), dict):
         chat["stream_options"] = payload["stream_options"]
-    _note_ignored_responses(payload, implemented=("include", "metadata") if hosted_web else ())
+    implemented = ("include", "metadata") if hosted_web else ()
+    if title_format:
+        implemented += ("text",)
+    _note_ignored_responses(payload, implemented=implemented)
     return chat
 
 
