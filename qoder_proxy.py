@@ -7264,11 +7264,18 @@ def _merge_system_messages_enabled():
                                            "disabled")
 
 
-def flatten_messages(messages, keep_reasoning=False, structured=False):
+_CODEX_TIME_REMINDER_RE = re.compile(
+    r"<current_time_reminder>It is [0-9]{4}-[0-9]{2}-[0-9]{2} "
+    r"[0-9]{2}:[0-9]{2}:[0-9]{2} UTC\.</current_time_reminder>")
+
+
+def flatten_messages(messages, keep_reasoning=False, structured=False, *, inline_codex_time=False):
     """把客户端会话压平成 Qoder 上游可接受的 {role, content} 序列。
 
     返回 (system_text, flat_msgs, images)：
-      - 所有 system/developer 消息按出现顺序用空行合并成 system_text（模板 system 的
+      - inline_codex_time 开启时，已有系统提示词的对话中，Codex 的独立时间提醒
+        以 system 角色留在原来的轮次。
+      - 其余 system/developer 消息按出现顺序用空行合并成 system_text（模板 system 的
         替换源）；issue #184：pydantic-ai 等客户端把每条 instruction 单独发成一条
         system 消息，旧实现只取第一条会静默丢掉后面的指令栈。没有 system 消息
         （或内容全为空）时仍为 None，回退规则不变。QD_MERGE_SYSTEM_MESSAGES=0 /
@@ -7315,7 +7322,11 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         text = sanitize_text(text) if isinstance(text, str) else text
         if role in ("system", "developer"):
             if text:
-                if _merge_system:
+                # 把每轮新增的时间拼到开头，会让 DeepSeek 缓存的历史前缀失效。
+                if (_merge_system and inline_codex_time and _system_parts and flat
+                        and _CODEX_TIME_REMINDER_RE.fullmatch(text.strip())):
+                    flat.append({"role": "system", "content": text})
+                elif _merge_system:
                     _system_parts.append(text)
                 elif system_text is None:
                     system_text = text
@@ -7488,9 +7499,10 @@ def build_qoder_body(payload, account, model_key, realm=None, conversation=None)
             model=model, model_key=model_key, realm=r, messages=messages)
     else:
         use_structured = bool(use_structured)
+    deepseek = is_deepseek_model(model, model_key)
     system_text, flat, images = flatten_messages(
-        messages, keep_reasoning=is_deepseek_model(model, model_key),
-        structured=use_structured)
+        messages, keep_reasoning=deepseek, structured=use_structured,
+        inline_codex_time=deepseek)
     # 图片在三协议桥接后统一预处理：不删图/不降分辨率，避免每轮重新转大 PNG。
     # 只处理 inline data URI；远程 URL 不由网关抓取，保留原有网络边界。
     flat, image_stats = qoder_images.prepare_messages(flat)

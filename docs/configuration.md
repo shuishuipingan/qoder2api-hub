@@ -40,6 +40,8 @@ python qoder_proxy.py [--accounts-dir DIR] (--set-panel-password | --backup-acco
 
 客户端一次发送多条 `system` / `developer` 消息时（例如 pydantic-ai 把每条 instruction 单独发成一条），网关按出现顺序用空行把它们合并成一条系统提示词再发给上游，不再只保留第一条。设 `QD_MERGE_SYSTEM_MESSAGES=0`（或 `off`）可回退旧的「只取第一条」行为；没有任何 system 内容时仍按上面的回退规则处理。
 
+用 DeepSeek 时，如果对话已有系统提示词，Codex 在后续轮次单独发来的 UTC 时间提醒会以 `system` 消息留在原处。这样每轮更新时间时，DeepSeek 仍能复用之前的对话缓存。
+
 在「设置 → 系统提示词」勾选「清空 Qoder 默认提示词」并保存。没有自定义提示词的新请求将省略 Qoder 的默认提示词。Kimi 调用工具时仍会收到网关的工具协议指令。
 
 ## 面板密码

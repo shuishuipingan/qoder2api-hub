@@ -53,6 +53,41 @@ check("outbound body starts with the single merged system prompt",
 check("user message still follows the merged prompt",
       body["messages"][1] == {"role": "user", "content": "请只回答一个词：你好。"}, body["messages"][1:3])
 
+
+def review_messages(items, model="DeepSeek-Flash", key="dfmodel"):
+    chat = P.responses_to_chat({"model": model, "instructions": "policy", "input": items})
+    return P.build_qoder_body(chat, account, key, realm="cn")["messages"]
+
+
+clock = "<current_time_reminder>It is 2026-01-01 12:00:00 UTC.</current_time_reminder>"
+later = clock.replace("12:00:00", "12:01:00")
+review = [
+    {"role": "developer", "content": "rule"},
+    {"role": "user", "content": "first"},
+    {"role": "developer", "content": [{"type": "input_text", "text": clock}]},
+]
+first = review_messages(review)
+second = review_messages(review + [
+    {"role": "assistant", "content": "ok"},
+    {"role": "user", "content": "second"},
+    {"role": "developer", "content": later},
+])
+check("Codex time stays at its turn with system role",
+      first == [{"role": "system", "content": "policy\n\nrule"}, review[1],
+                {"role": "system", "content": clock}], first)
+check("the next reminder leaves the previous DeepSeek prefix intact",
+      second[:len(first)] == first and second[-1] == {"role": "system", "content": later}, second)
+mixed = clock.replace(" UTC.", " UTC. Extra instruction.")
+tail = review_messages(review + [{"role": "developer", "content": mixed},
+                                 {"role": "user", "content": clock}])
+check("other instructions still merge and user text keeps its role",
+      tail[0]["content"] == "policy\n\nrule\n\n" + mixed and tail[-1]["role"] == "user", tail)
+check("other models still merge reminders",
+      review_messages(review, "Kimi-K3.1-Pro", "kmodel_latest")[0]["content"] == "policy\n\nrule\n\n" + clock)
+with mock.patch.dict(os.environ, {"QD_MERGE_SYSTEM_MESSAGES": "off"}):
+    check("legacy mode still takes only the first system message",
+          review_messages(review) == [{"role": "system", "content": "policy"}, review[1]])
+
 kimi = P.build_qoder_body({"model": "Kimi-K3.1-Pro", "messages": messages,
                            "tools": [{"type": "function", "function": {
                                "name": "lookup", "parameters": {"type": "object"}}}]},
