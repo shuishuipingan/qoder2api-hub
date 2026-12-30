@@ -38,7 +38,7 @@ python qoder_proxy.py [--accounts-dir DIR] (--set-panel-password | --backup-acco
 
 非空的客户端系统提示词优先，其次是非空启动参数 `--system-prompt`；空字符串不覆盖下一级。两者都没有时，网关默认发送 Qoder 模板自带的提示词。显式传入 `--system-prompt "You are a helpful assistant."` 时，这段文字作为自定义值发送。
 
-客户端一次发送多条 `system` / `developer` 消息时（例如 pydantic-ai 把每条 instruction 单独发成一条），网关按出现顺序用空行把它们合并成一条系统提示词再发给上游，不再只保留第一条。设 `QD_MERGE_SYSTEM_MESSAGES=0`（或 `off`）可回退旧的「只取第一条」行为；没有任何 system 内容时仍按上面的回退规则处理。
+客户端在开头一次发送多条 `system` / `developer` 消息时（例如 pydantic-ai 把每条 instruction 单独发成一条），网关按出现顺序用空行把它们合并成一条系统提示词再发给上游，不再只保留第一条。进入对话后出现的 `system` / `developer` 消息（例如 Claude Code 每轮注入的 `<total_tokens>` 提醒）原位降级为 user，不再置顶，避免每轮变化的动态内容破坏前缀缓存。设 `QD_MERGE_SYSTEM_MESSAGES=0`（或 `off`）可回退旧的「只取开头第一条」行为；中途消息仍原位保留。没有任何 system 内容时仍按上面的回退规则处理。
 
 在「设置 → 系统提示词」勾选「清空 Qoder 默认提示词」并保存。没有自定义提示词的新请求将省略 Qoder 的默认提示词。Kimi 调用工具时仍会收到网关的工具协议指令。
 
@@ -227,7 +227,7 @@ Redis 仅开放 Compose 内部网络，数据由专用命名卷保存。
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `QD_STRUCTURED_TOOL_HISTORY` | `auto` | 工具调用历史以结构化形式发给上游。`auto` 在 CN / INTL 的 Qwen / GLM / DeepSeek / Kimi 上启用；也可设为 `on` / `off` |
-| `QD_MERGE_SYSTEM_MESSAGES` | `1` | 合并客户端发来的多条 `system` / `developer` 消息（按序用空行连接）；`0` / `off` 回退只取第一条 |
+| `QD_MERGE_SYSTEM_MESSAGES` | `1` | 按序用空行连接开头连续的多条 `system` / `developer` 消息；`0` / `off` 回退只取开头第一条。对话中途的 `system` / `developer` 始终原位降级为 user，不受此开关影响 |
 | `QD_TOOL_RESULT_KEEP` | `2000` | 截短历史工具结果时，头尾各保留的字符数；`0` / `off` 表示不截短 |
 | `QD_TOOL_RESULT_SCOPE` | `tail` | 截短范围：`tail` 只保留最后 N 条完整、`all` 全部截短、`turn` 是旧行为（会破坏前缀缓存） |
 | `QD_TOOL_RESULT_KEEP_TAIL` | `3` | `tail` 模式下保留完整的最后几条（v1.10.9 起默认 3，此前为 1） |
