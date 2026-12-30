@@ -1,4 +1,4 @@
-"""#184: every system/developer instruction reaches upstream, in order."""
+"""#184: leading system/developer instructions merge; mid-conversation ones stay inline."""
 import http.client
 import io
 import json
@@ -31,20 +31,59 @@ messages = [
     {"role": "system", "content": ""},
     {"role": "developer", "content": "   "},
     {"role": "system", "content": "tail rule"},
+    {"role": "developer", "content": "mid developer rule"},
 ]
 merged, flat, _ = P.flatten_messages(messages)
-expected = "你的回答必须以 ALPHA 开头。\n\n你的回答必须以 BETA 开头。\n\ndeveloper rule\n\n   \n\ntail rule"
-check("all non-empty system/developer messages are merged in order",
+expected = "你的回答必须以 ALPHA 开头。\n\n你的回答必须以 BETA 开头。\n\ndeveloper rule"
+check("leading system/developer messages are merged in order",
       merged == expected, (merged, expected))
-check("system messages are not left inside the flat conversation",
-      [m["role"] for m in flat] == ["user"], flat)
+check("mid-conversation system/developer messages stay in place as user messages",
+      flat == [
+          {"role": "user", "content": "请只回答一个词：你好。"},
+          {"role": "user", "content": "tail rule"},
+          {"role": "user", "content": "mid developer rule"},
+      ], flat)
 check("no system content still returns None", P.flatten_messages([{"role": "user", "content": "hi"}])[0] is None)
 check("empty system messages alone still return None",
       P.flatten_messages([{"role": "system", "content": ""}, {"role": "developer", "content": ""}])[0] is None)
 with mock.patch.dict(os.environ, {"QD_MERGE_SYSTEM_MESSAGES": "off"}):
-    old, _, _ = P.flatten_messages(messages)
-check("QD_MERGE_SYSTEM_MESSAGES=off restores first-message-only behaviour",
+    old, old_flat, _ = P.flatten_messages(messages)
+check("QD_MERGE_SYSTEM_MESSAGES=off restores leading first-message-only behaviour",
       old == messages[0]["content"], old)
+check("off still keeps mid-conversation system content in place",
+      old_flat == flat, old_flat)
+
+print("[184] mid-conversation system keeps prompt-cache prefix stable")
+base = [
+    {"role": "system", "content": "固定系统提示"},
+    {"role": "user", "content": "开始"},
+    {"role": "assistant", "content": "好的"},
+]
+reminder1 = "<total_tokens>14964545 tokens left</total_tokens>"
+reminder2 = "<total_tokens>14958443 tokens left</total_tokens>"
+system1, flat1, _ = P.flatten_messages(base + [{"role": "system", "content": reminder1}])
+system2, flat2, _ = P.flatten_messages(base + [{"role": "system", "content": reminder2}])
+check("dynamic reminder does not change the head system prompt",
+      system1 == system2 == "固定系统提示", (system1, system2))
+check("dynamic reminder stays in place as user",
+      flat1[-1] == {"role": "user", "content": reminder1}
+      and flat2[-1] == {"role": "user", "content": reminder2}, (flat1[-1], flat2[-1]))
+check("messages before the latest reminder are byte-identical",
+      json.dumps(flat1[:-1], ensure_ascii=False, sort_keys=True)
+      == json.dumps(flat2[:-1], ensure_ascii=False, sort_keys=True),
+      (flat1[:-1], flat2[:-1]))
+turn1 = base + [{"role": "system", "content": reminder1}]
+turn2 = turn1 + [
+    {"role": "assistant", "content": "收到"},
+    {"role": "user", "content": "继续"},
+    {"role": "system", "content": reminder2},
+]
+_, flat_turn1, _ = P.flatten_messages(turn1)
+_, flat_turn2, _ = P.flatten_messages(turn2)
+check("next turn extends the previous flattened prefix unchanged",
+      json.dumps(flat_turn2[:len(flat_turn1)], ensure_ascii=False, sort_keys=True)
+      == json.dumps(flat_turn1, ensure_ascii=False, sort_keys=True),
+      (flat_turn1, flat_turn2[:len(flat_turn1)]))
 
 account = A.Account({"uid": "fixture", "realm": "cn", "accessToken": "fake"})
 body = P.build_qoder_body({"model": "DeepSeek-Flash", "messages": messages}, account, "dfmodel", realm="cn")
@@ -52,6 +91,8 @@ check("outbound body starts with the single merged system prompt",
       body["messages"][0] == {"role": "system", "content": expected}, body["messages"][0])
 check("user message still follows the merged prompt",
       body["messages"][1] == {"role": "user", "content": "请只回答一个词：你好。"}, body["messages"][1:3])
+check("mid-conversation system content remains inline after the user message",
+      body["messages"][1:] == flat, body["messages"][1:])
 
 kimi = P.build_qoder_body({"model": "Kimi-K3.1-Pro", "messages": messages,
                            "tools": [{"type": "function", "function": {
@@ -92,9 +133,12 @@ with tempfile.TemporaryDirectory(prefix="q184-") as tmp:
             response = conn.getresponse()
             response.read()
             conn.close()
-            check("HTTP Chat Completions forwards the merged instructions",
+            check("HTTP Chat Completions forwards the leading merged instructions",
                   response.status == 200 and captured and captured[0]["messages"][0]["content"] == expected,
                   (response.status, captured[:1]))
+            check("HTTP Chat Completions keeps mid-conversation system content inline",
+                  captured and captured[0]["messages"][1:] == flat,
+                  captured and captured[0]["messages"][1:])
         finally:
             server.shutdown()
             server.server_close()

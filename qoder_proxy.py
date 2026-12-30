@@ -7250,10 +7250,12 @@ def structured_tool_history_enabled(model="", model_key="", realm="",
 
 
 def _merge_system_messages_enabled():
-    """Whether all system/developer messages are merged into one prompt (issue #184).
+    """Whether leading system/developer messages are merged into one prompt (issue #184).
 
     Default on. QD_MERGE_SYSTEM_MESSAGES=0 / off / false / no / disable disables
-    it and restores the old "first non-empty system message wins" behaviour.
+    merging and restores the old "first leading system message wins" behaviour.
+    Mid-conversation system/developer messages are always kept in place as user
+    messages, regardless of this switch.
     Read per call so tests and operators can flip it without a restart of the
     module-level switch.
     """
@@ -7268,11 +7270,15 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
     """把客户端会话压平成 Qoder 上游可接受的 {role, content} 序列。
 
     返回 (system_text, flat_msgs, images)：
-      - 所有 system/developer 消息按出现顺序用空行合并成 system_text（模板 system 的
-        替换源）；issue #184：pydantic-ai 等客户端把每条 instruction 单独发成一条
-        system 消息，旧实现只取第一条会静默丢掉后面的指令栈。没有 system 消息
-        （或内容全为空）时仍为 None，回退规则不变。QD_MERGE_SYSTEM_MESSAGES=0 /
-        off 可回退到旧的「只取第一条」行为。
+      - 只合并**开头连续**的 system/developer 消息，按出现顺序用空行连接成
+        system_text（模板 system 的替换源）；issue #184：pydantic-ai 等客户端把
+        每条 instruction 单独发成一条 system 消息，旧实现只取第一条会静默丢掉
+        后面的指令栈。没有 system 消息（或内容全为空）时仍为 None，回退规则
+        不变。QD_MERGE_SYSTEM_MESSAGES=0 / off 可回退到旧的「只取开头第一条」
+        行为。
+      - 进入对话后的 system/developer 消息（例如 Claude Code 每轮注入的动态
+        <total_tokens> 提醒）原位降级成 user，不再置顶合并：把每轮变化的内容
+        搬到开头会让上游前缀缓存从该处起失效。空白的中途 system 跳过。
       - user/assistant 原位保留（content 压平为字符串）
       - tool 结果：structured=True 时保留 {role:"tool", tool_call_id, content}
         （content 恒为空字符串而非 null——task-31 实测 null 会让上游转换层丢掉
@@ -7289,6 +7295,7 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
     system_text = None
     _system_parts = []
     _merge_system = _merge_system_messages_enabled()
+    _in_dialog = False
     flat, images = [], []
     # 暴露面削减只作用于历史（当前轮的 tool 结果必须完整保留）。
     _keep = _tool_result_keep_chars()
@@ -7314,12 +7321,16 @@ def flatten_messages(messages, keep_reasoning=False, structured=False):
         images.extend(imgs)
         text = sanitize_text(text) if isinstance(text, str) else text
         if role in ("system", "developer"):
-            if text:
-                if _merge_system:
-                    _system_parts.append(text)
-                elif system_text is None:
-                    system_text = text
+            if not _in_dialog:
+                if text:
+                    if _merge_system:
+                        _system_parts.append(text)
+                    elif system_text is None:
+                        system_text = text
+            elif text and text.strip():
+                flat.append({"role": "user", "content": text})
             continue
+        _in_dialog = True
         if role == "tool":
             name = ""
             tc = m.get("name") or ""
